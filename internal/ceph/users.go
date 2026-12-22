@@ -2,6 +2,7 @@ package ceph
 
 import (
 	"context"
+	"sort"
 
 	"github.com/ceph/go-ceph/rgw/admin"
 )
@@ -106,11 +107,17 @@ func (c *Client) UpdateUser(ctx context.Context, spec UserSpec) (*User, error) {
 }
 
 // DeleteUser removes an RGW user. A NoSuchUser response is treated as success.
+// When RGW refuses because the user still owns buckets, it returns a
+// *UserOwnsBucketsError naming them.
 func (c *Client) DeleteUser(ctx context.Context, uid string) error {
 	err := c.admin.RemoveUser(ctx, admin.User{ID: uid})
 	c.forgetIdentity(uid)
-	if IsNotFound(err) {
+	if err == nil || IsNotFound(err) {
 		return nil
+	}
+	if buckets, lerr := c.admin.ListUsersBuckets(ctx, uid); lerr == nil && len(buckets) > 0 {
+		sort.Strings(buckets)
+		return &UserOwnsBucketsError{UID: uid, Buckets: buckets, Cause: err}
 	}
 	return err
 }

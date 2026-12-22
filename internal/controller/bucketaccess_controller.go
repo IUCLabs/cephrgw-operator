@@ -8,6 +8,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -40,11 +41,12 @@ func (r *BucketAccessReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err := r.Get(ctx, req.NamespacedName, &ba); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	before := ba.Status.DeepCopy()
 
 	managed := ba.Spec.UserRef == ""
 	uid, err := r.resolveUID(ctx, &ba)
 	if err != nil {
-		return r.fail(ctx, &ba, "ResolveFailed", err)
+		return r.fail(ctx, &ba, before, "ResolveFailed", err)
 	}
 
 	if !ba.DeletionTimestamp.IsZero() {
@@ -53,7 +55,7 @@ func (r *BucketAccessReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			// when the grant does not ask to retain it.
 			if managed && uid != "" && !ba.Spec.RetainOnDelete {
 				if err := r.Ceph.DeleteUser(ctx, uid); err != nil {
-					return r.fail(ctx, &ba, "DeleteFailed", err)
+					return r.fail(ctx, &ba, before, "DeleteFailed", err)
 				}
 			}
 			controllerutil.RemoveFinalizer(&ba, finalizer)
@@ -75,9 +77,9 @@ func (r *BucketAccessReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	var bucket v1alpha1.Bucket
 	if err := r.Get(ctx, types.NamespacedName{Namespace: ba.Namespace, Name: ba.Spec.BucketRef}, &bucket); err != nil {
 		if apierrors.IsNotFound(err) {
-			return r.pending(ctx, &ba, "BucketMissing", fmt.Sprintf("waiting for Bucket %q", ba.Spec.BucketRef))
+			return r.pending(ctx, &ba, before, "BucketMissing", fmt.Sprintf("waiting for Bucket %q", ba.Spec.BucketRef))
 		}
-		return r.fail(ctx, &ba, "BucketLookupFailed", err)
+		return r.fail(ctx, &ba, before, "BucketLookupFailed", err)
 	}
 	bucketName := orDefault(bucket.Status.BucketName, orDefault(bucket.Spec.BucketName, bucket.Name))
 
@@ -90,15 +92,15 @@ func (r *BucketAccessReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 		user, err := r.ensureUser(ctx, uid)
 		if err != nil {
-			return r.fail(ctx, &ba, "UserFailed", err)
+			return r.fail(ctx, &ba, before, "UserFailed", err)
 		}
 		key, ok := user.S3Key()
 		if !ok {
-			return r.fail(ctx, &ba, "NoKeys", fmt.Errorf("user %s has no S3 keys", uid))
+			return r.fail(ctx, &ba, before, "NoKeys", fmt.Errorf("user %s has no S3 keys", uid))
 		}
 		if err := upsertSecret(ctx, r.Client, r.Scheme, &ba, secretName, ba.Namespace,
 			credentialSecretData(key, uid, r.Endpoint, bucketName)); err != nil {
-			return r.fail(ctx, &ba, "SecretFailed", err)
+			return r.fail(ctx, &ba, before, "SecretFailed", err)
 		}
 	}
 
@@ -109,10 +111,10 @@ func (r *BucketAccessReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	ba.Status.ObservedGeneration = ba.Generation
 	setReady(&ba.Status.Conditions, ba.Generation, true, "Granted",
 		fmt.Sprintf("%s access for %s applied to bucket %s", ba.Spec.Level, uid, bucketName))
-	if err := r.Status().Update(ctx, &ba); err != nil {
+	if _, err := updateStatusIfChanged(ctx, r.Client, &ba, before, &ba.Status); err != nil {
 		return ctrl.Result{}, err
 	}
-	logger.Info("bucket access reconciled", "bucket", bucketName, "uid", uid, "level", ba.Spec.Level)
+	logger.Info("bucket access reconciled", "bucket", bucketName, "uid", uid, "accessLevel", ba.Spec.Level)
 	return ctrl.Result{RequeueAfter: requeueSteady}, nil
 }
 
@@ -147,23 +149,23 @@ func (r *BucketAccessReconciler) ensureUser(ctx context.Context, uid string) (*c
 	return r.Ceph.GetUser(ctx, uid)
 }
 
-func (r *BucketAccessReconciler) pending(ctx context.Context, ba *v1alpha1.BucketAccess, reason, msg string) (ctrl.Result, error) {
+func (r *BucketAccessReconciler) pending(ctx context.Context, ba *v1alpha1.BucketAccess, before *v1alpha1.BucketAccessStatus, reason, msg string) (ctrl.Result, error) {
 	ba.Status.Phase = "Pending"
 	ba.Status.Bound = false
 	ba.Status.ObservedGeneration = ba.Generation
 	setReady(&ba.Status.Conditions, ba.Generation, false, reason, msg)
-	if err := r.Status().Update(ctx, ba); err != nil {
+	if _, err := updateStatusIfChanged(ctx, r.Client, ba, before, &ba.Status); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: requeueShort}, nil
 }
 
-func (r *BucketAccessReconciler) fail(ctx context.Context, ba *v1alpha1.BucketAccess, reason string, cause error) (ctrl.Result, error) {
+func (r *BucketAccessReconciler) fail(ctx context.Context, ba *v1alpha1.BucketAccess, before *v1alpha1.BucketAccessStatus, reason string, cause error) (ctrl.Result, error) {
 	ba.Status.Phase = "Error"
 	ba.Status.Bound = false
 	ba.Status.ObservedGeneration = ba.Generation
-	setReady(&ba.Status.Conditions, ba.Generation, false, reason, cause.Error())
-	if err := r.Status().Update(ctx, ba); err != nil {
+	setReady(&ba.Status.Conditions, ba.Generation, false, reason, ceph.StableMessage(cause))
+	if _, err := updateStatusIfChanged(ctx, r.Client, ba, before, &ba.Status); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, cause
@@ -171,7 +173,7 @@ func (r *BucketAccessReconciler) fail(ctx context.Context, ba *v1alpha1.BucketAc
 
 func (r *BucketAccessReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1alpha1.BucketAccess{}).
+		For(&v1alpha1.BucketAccess{}, builder.WithPredicates(ownObjectPredicate())).
 		Watches(&v1alpha1.ObjectStoreUser{}, handler.EnqueueRequestsFromMapFunc(r.accessForUser)).
 		Complete(r)
 }

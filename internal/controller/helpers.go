@@ -3,14 +3,18 @@ package controller
 import (
 	"context"
 	"net/url"
+	"slices"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	"github.com/IUCLabs/cephrgw-operator/internal/ceph"
 )
@@ -39,6 +43,32 @@ func setReady(conds *[]metav1.Condition, gen int64, ok bool, reason, msg string)
 		Reason:             reason,
 		Message:            truncate(msg, 32000),
 	})
+}
+
+// ownObjectPredicate filters events for a controller's primary resource so its
+// own status writes do not re-trigger it; failures then back off through the
+// workqueue rate limiter instead of looping on the watch.
+func ownObjectPredicate() predicate.Predicate {
+	return predicate.Or[client.Object](
+		predicate.GenerationChangedPredicate{},
+		predicate.AnnotationChangedPredicate{},
+		predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return false
+			}
+			return !e.ObjectOld.GetDeletionTimestamp().Equal(e.ObjectNew.GetDeletionTimestamp()) ||
+				!slices.Equal(e.ObjectOld.GetFinalizers(), e.ObjectNew.GetFinalizers())
+		}},
+	)
+}
+
+// updateStatusIfChanged writes obj's status only when it differs from before,
+// reporting whether a write happened.
+func updateStatusIfChanged(ctx context.Context, c client.Client, obj client.Object, before, after any) (bool, error) {
+	if equality.Semantic.DeepEqual(before, after) {
+		return false, nil
+	}
+	return true, c.Status().Update(ctx, obj)
 }
 
 func truncate(s string, n int) string {
