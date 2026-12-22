@@ -9,6 +9,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -40,6 +41,7 @@ func (r *BucketReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err := r.Get(ctx, req.NamespacedName, &b); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	before := b.Status.DeepCopy()
 
 	bucketName := orDefault(b.Spec.BucketName, b.Name)
 
@@ -47,7 +49,7 @@ func (r *BucketReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		if controllerutil.ContainsFinalizer(&b, finalizer) {
 			if !b.Spec.RetainOnDelete {
 				if err := r.Ceph.DeleteBucket(ctx, bucketName, b.Spec.PurgeOnDelete); err != nil {
-					return r.fail(ctx, &b, "DeleteFailed", err)
+					return r.fail(ctx, &b, before, "DeleteFailed", err)
 				}
 			}
 			controllerutil.RemoveFinalizer(&b, finalizer)
@@ -68,12 +70,12 @@ func (r *BucketReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	var owner v1alpha1.ObjectStoreUser
 	if err := r.Get(ctx, types.NamespacedName{Namespace: b.Namespace, Name: b.Spec.OwnerRef}, &owner); err != nil {
 		if apierrors.IsNotFound(err) {
-			return r.pending(ctx, &b, "OwnerMissing", fmt.Sprintf("waiting for ObjectStoreUser %q", b.Spec.OwnerRef))
+			return r.pending(ctx, &b, before, "OwnerMissing", fmt.Sprintf("waiting for ObjectStoreUser %q", b.Spec.OwnerRef))
 		}
-		return r.fail(ctx, &b, "OwnerLookupFailed", err)
+		return r.fail(ctx, &b, before, "OwnerLookupFailed", err)
 	}
 	if owner.Status.UID == "" || owner.Status.Phase != "Ready" {
-		return r.pending(ctx, &b, "OwnerNotReady", fmt.Sprintf("ObjectStoreUser %q not ready", b.Spec.OwnerRef))
+		return r.pending(ctx, &b, before, "OwnerNotReady", fmt.Sprintf("ObjectStoreUser %q not ready", b.Spec.OwnerRef))
 	}
 	ownerUID := owner.Status.UID
 
@@ -98,14 +100,14 @@ func (r *BucketReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		}
 		info, err = r.Ceph.CreateBucket(ctx, createSpec)
 		if err != nil {
-			return r.fail(ctx, &b, "CreateFailed", err)
+			return r.fail(ctx, &b, before, "CreateFailed", err)
 		}
 		logger.Info("created bucket", "bucket", bucketName, "owner", ownerUID)
 		if firstObserve {
 			b.Status.Adopted = false
 		}
 	} else if err != nil {
-		return r.fail(ctx, &b, "LookupFailed", err)
+		return r.fail(ctx, &b, before, "LookupFailed", err)
 	} else if firstObserve {
 		b.Status.Adopted = true
 		logger.Info("adopted existing bucket", "bucket", bucketName, "owner", ownerUID)
@@ -119,7 +121,7 @@ func (r *BucketReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// empty PlacementTarget imposes no constraint.
 	if pc := placementConflict(b.Spec.PlacementTarget, info.PlacementRule); pc {
 		b.Status.PlacementTarget = info.PlacementRule
-		return r.fail(ctx, &b, "PlacementImmutable", fmt.Errorf(
+		return r.fail(ctx, &b, before, "PlacementImmutable", fmt.Errorf(
 			"bucket %q is on placement target %q but spec requests %q; RGW cannot move a bucket between placement targets",
 			bucketName, info.PlacementRule, b.Spec.PlacementTarget))
 	}
@@ -127,7 +129,7 @@ func (r *BucketReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// Versioning (forced on when object lock is enabled).
 	if b.Spec.Versioning || (b.Spec.ObjectLock != nil && b.Spec.ObjectLock.Enabled) {
 		if err := r.Ceph.SetBucketVersioning(ctx, bucketName, bucketID, ownerUID, true); err != nil {
-			return r.fail(ctx, &b, "VersioningFailed", err)
+			return r.fail(ctx, &b, before, "VersioningFailed", err)
 		}
 	}
 
@@ -135,11 +137,11 @@ func (r *BucketReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if len(b.Spec.Tags) > 0 {
 		tj, err := ceph.BuildTagJSON(b.Spec.Tags)
 		if err != nil {
-			return r.fail(ctx, &b, "TagsFailed", err)
+			return r.fail(ctx, &b, before, "TagsFailed", err)
 		}
 		if tj != "" {
 			if err := r.Ceph.SetBucketTags(ctx, bucketName, bucketID, ownerUID, tj); err != nil {
-				return r.fail(ctx, &b, "TagsFailed", err)
+				return r.fail(ctx, &b, before, "TagsFailed", err)
 			}
 		}
 	}
@@ -147,7 +149,7 @@ func (r *BucketReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// Bucket default quota (applied to the owner).
 	if q := b.Spec.Quota; q != nil {
 		if err := r.Ceph.SetUserQuota(ctx, ownerUID, "bucket", q.Enabled, q.MaxSizeBytes, q.MaxObjects); err != nil {
-			return r.fail(ctx, &b, "QuotaFailed", err)
+			return r.fail(ctx, &b, before, "QuotaFailed", err)
 		}
 	}
 
@@ -159,18 +161,18 @@ func (r *BucketReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if managePolicy(&b) {
 		grants, p, err := r.collectGrants(ctx, b.Namespace, b.Name)
 		if err != nil {
-			return r.fail(ctx, &b, "GrantsFailed", err)
+			return r.fail(ctx, &b, before, "GrantsFailed", err)
 		}
 		existing, err := r.Ceph.GetBucketPolicy(ctx, bucketName, ownerUID)
 		if err != nil {
-			return r.fail(ctx, &b, "PolicyReadFailed", err)
+			return r.fail(ctx, &b, before, "PolicyReadFailed", err)
 		}
 		policy, err := ceph.MergeBucketPolicy(existing, bucketName, grants)
 		if err != nil {
-			return r.fail(ctx, &b, "PolicyBuildFailed", err)
+			return r.fail(ctx, &b, before, "PolicyBuildFailed", err)
 		}
 		if err := r.Ceph.SetBucketPolicy(ctx, bucketName, bucketID, ownerUID, policy); err != nil {
-			return r.fail(ctx, &b, "PolicyFailed", err)
+			return r.fail(ctx, &b, before, "PolicyFailed", err)
 		}
 		principals = p
 	}
@@ -183,7 +185,7 @@ func (r *BucketReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	b.Status.PolicyPrincipals = int32(principals)
 	b.Status.ObservedGeneration = b.Generation
 	setReady(&b.Status.Conditions, b.Generation, true, "Provisioned", "bucket provisioned")
-	if err := r.Status().Update(ctx, &b); err != nil {
+	if _, err := updateStatusIfChanged(ctx, r.Client, &b, before, &b.Status); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: requeueSteady}, nil
@@ -274,21 +276,21 @@ func placementConflict(specPlacement, livePlacement string) bool {
 	return specPlacement != livePlacement
 }
 
-func (r *BucketReconciler) pending(ctx context.Context, b *v1alpha1.Bucket, reason, msg string) (ctrl.Result, error) {
+func (r *BucketReconciler) pending(ctx context.Context, b *v1alpha1.Bucket, before *v1alpha1.BucketStatus, reason, msg string) (ctrl.Result, error) {
 	b.Status.Phase = "Pending"
 	b.Status.ObservedGeneration = b.Generation
 	setReady(&b.Status.Conditions, b.Generation, false, reason, msg)
-	if err := r.Status().Update(ctx, b); err != nil {
+	if _, err := updateStatusIfChanged(ctx, r.Client, b, before, &b.Status); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: requeueShort}, nil
 }
 
-func (r *BucketReconciler) fail(ctx context.Context, b *v1alpha1.Bucket, reason string, cause error) (ctrl.Result, error) {
+func (r *BucketReconciler) fail(ctx context.Context, b *v1alpha1.Bucket, before *v1alpha1.BucketStatus, reason string, cause error) (ctrl.Result, error) {
 	b.Status.Phase = "Error"
 	b.Status.ObservedGeneration = b.Generation
-	setReady(&b.Status.Conditions, b.Generation, false, reason, cause.Error())
-	if err := r.Status().Update(ctx, b); err != nil {
+	setReady(&b.Status.Conditions, b.Generation, false, reason, ceph.StableMessage(cause))
+	if _, err := updateStatusIfChanged(ctx, r.Client, b, before, &b.Status); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, cause
@@ -296,7 +298,7 @@ func (r *BucketReconciler) fail(ctx context.Context, b *v1alpha1.Bucket, reason 
 
 func (r *BucketReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1alpha1.Bucket{}).
+		For(&v1alpha1.Bucket{}, builder.WithPredicates(ownObjectPredicate())).
 		Watches(&v1alpha1.BucketAccess{}, handler.EnqueueRequestsFromMapFunc(r.bucketForAccess)).
 		Watches(&v1alpha1.ObjectStoreUser{}, handler.EnqueueRequestsFromMapFunc(r.bucketsForOwner)).
 		Complete(r)
